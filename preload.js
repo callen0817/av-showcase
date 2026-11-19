@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     fileExists: (path) => ipcRenderer.invoke('file-exists', { path }),
     readFileBin: (path) => ipcRenderer.invoke('read-file-bin', { path }),
     writeFile: (path, content) => ipcRenderer.invoke('write-file', { path, content }),
+    appendFile: (path, content) => ipcRenderer.invoke('append-file', { path, content }),
     apiRequest: (endpoint, payload) => ipcRenderer.invoke('api-request', { endpoint, payload }),
     selectDirectory: () => ipcRenderer.invoke('select-directory'),
     selectFile: (filters) => ipcRenderer.invoke('select-file', filters),

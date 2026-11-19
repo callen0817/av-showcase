@@ -16,6 +16,7 @@ class WalkthroughApp {
         this.sceneState = {
             projectData: null,
             projectPath: null,
+            currentScanKey: null,
             currentScanDate: null,
             currentScan: null,      // Active scan date metadata object
             currentPano: null,      // Active panorama metadata object
@@ -44,7 +45,10 @@ class WalkthroughApp {
         this.projectManager = new ProjectManager();
         this.renderer = new WalkthroughRenderer(this.container);
         this.navigation = new WalkthroughNavigation(this.renderer);
-        this.floorplans = {}; // Cache floorplan images: floor_id -> ImageElement
+        this.floorplans = {}; // Cache floorplan images: `${scanKey}:${floorId}` -> ImageElement
+        this.floorplanLoading = new Set(); // Prevent duplicate in-flight keyplan fetches
+        this._panoRequestSeq = 0; // Guard against out-of-order async pano loads
+        this._navTween = null;
         
         // Organizer folder state
         this.recentProjects = [];
@@ -86,6 +90,16 @@ class WalkthroughApp {
         return scan.scan_dir || ('Scans/' + this.getScanKey(scan));
     }
 
+    getFloorplanCacheKey(floorId) {
+        const scanKey = this.sceneState.currentScanKey || this.getScanKey(this.sceneState.currentScan);
+        return `${scanKey}:${floorId}`;
+    }
+
+    clearFloorplansCache() {
+        this.floorplans = {};
+        this.floorplanLoading.clear();
+    }
+
     initControls() {
         // Drag-to-look rotation bindings
         this.container.addEventListener('mousedown', this.onMouseDown.bind(this));
@@ -108,17 +122,22 @@ class WalkthroughApp {
                 if (!floor.fpOffset) floor.fpOffset = { x: 0, y: 0 };
                 if (!floor.fpScale) floor.fpScale = 1.0;
                 
+                const key = e.key.toLowerCase();
                 const step = 2;
-                if (e.key === 'ArrowUp' || e.key === 'w') floor.fpOffset.y -= step;
-                if (e.key === 'ArrowDown' || e.key === 's') floor.fpOffset.y += step;
-                if (e.key === 'ArrowLeft' || e.key === 'a') floor.fpOffset.x -= step;
-                if (e.key === 'ArrowRight' || e.key === 'd') floor.fpOffset.x += step;
-                if (e.key === '+' || e.key === '=') floor.fpScale *= 1.02;
-                if (e.key === '-') floor.fpScale *= 0.98;
+                let handled = true;
+                if (key === 'arrowup' || key === 'w') floor.fpOffset.y -= step;
+                else if (key === 'arrowdown' || key === 's') floor.fpOffset.y += step;
+                else if (key === 'arrowleft' || key === 'a') floor.fpOffset.x -= step;
+                else if (key === 'arrowright' || key === 'd') floor.fpOffset.x += step;
+                else if (e.key === '+' || e.key === '=') floor.fpScale *= 1.02;
+                else if (e.key === '-' || e.key === '_') floor.fpScale *= 0.98;
+                else handled = false;
                 
-                this.projectManager.isModified = true; // Mark project modified to save calibration
-                this.renderKeyplan();
-                e.preventDefault();
+                if (handled) {
+                    this.projectManager.isModified = true; // Mark project modified to save calibration
+                    this.renderKeyplan();
+                    e.preventDefault();
+                }
             }
         });
     }
@@ -194,9 +213,8 @@ class WalkthroughApp {
             const paths = await window.electronAPI.selectFile([{ name: 'AV Showcase Project', extensions: ['avproj'] }]);
             if (paths && paths.length > 0) {
                 let p = paths[0];
-                if (p.endsWith('project.avproj')) {
-                    p = p.substring(0, p.lastIndexOf('\\'));
-                    if (p === '') p = p.substring(0, p.lastIndexOf('/'));
+                if (p.toLowerCase().endsWith('.avproj')) {
+                    p = p.replace(/[\\\/][^\\\/]+$/, '');
                 }
                 this.loadProject(p);
             }
@@ -450,7 +468,8 @@ class WalkthroughApp {
                 reader.onload = (event) => {
                     const img = new Image();
                     img.onload = () => {
-                        this.floorplans[this.sceneState.currentFloorId] = img;
+                        const fpKey = this.getFloorplanCacheKey(this.sceneState.currentFloorId);
+                        this.floorplans[fpKey] = img;
                         this.renderKeyplan();
                     };
                     img.src = event.target.result;
@@ -566,8 +585,13 @@ class WalkthroughApp {
     showHome() {
         this.projectManager.stopAutosaveLoop();
         this.renderer.unloadPointCloud();
+        this.renderer.clearTextureCache();
+        this.navigation.clearNavMarkers();
+        this.clearFloorplansCache();
+        this._panoRequestSeq++;
         
         // Clean scan state to prevent coordinate leaks across different projects
+        this.sceneState.currentScanKey = null;
         this.sceneState.currentScanDate = null;
         this.sceneState.currentScan = null;
         this.sceneState.currentPano = null;
@@ -604,14 +628,14 @@ class WalkthroughApp {
 
         container.innerHTML = '';
 
-        // Helper function to build project card element
+        // Helper function to build project card element safely without raw HTML interpolation
         const createProjectCard = (p) => {
             const card = document.createElement('div');
             card.className = 'project-card';
             card.innerHTML = `
                 <div class="project-card-info">
-                    <h4>${p.name}</h4>
-                    <p>${p.path}</p>
+                    <h4 class="project-card-name"></h4>
+                    <p class="project-card-path"></p>
                 </div>
                 <div class="project-card-actions" style="display: flex; gap: 8px;">
                     <button class="btn-move-project" title="Move to Folder" style="color: #64748b; background: transparent; border: none; padding: 4px; cursor: pointer;">
@@ -627,6 +651,8 @@ class WalkthroughApp {
                     </button>
                 </div>
             `;
+            card.querySelector('.project-card-name').textContent = p.name || '';
+            card.querySelector('.project-card-path').textContent = p.path || '';
             card.querySelector('.project-card-info').addEventListener('click', () => this.loadProject(p.path));
             card.querySelector('.btn-move-project').addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -682,7 +708,7 @@ class WalkthroughApp {
                                 <polyline points="6 9 12 15 18 9"></polyline>
                             </svg>
                         </span>
-                        <span class="folder-title">${fName}</span>
+                        <span class="folder-title"></span>
                     </div>
                     <div class="folder-actions">
                         <button class="btn-delete-folder" title="Delete Folder">
@@ -695,6 +721,7 @@ class WalkthroughApp {
                 </div>
                 <div class="folder-projects"></div>
             `;
+            folderSection.querySelector('.folder-title').textContent = fName;
 
             // Toggle collapse
             folderSection.querySelector('.folder-title-area').addEventListener('click', () => {
@@ -1128,7 +1155,7 @@ class WalkthroughApp {
         }
     }
 
-    async loadScan(scanKey) {
+    async loadScan(scanKey, preferredTarget = null) {
         const prevKey = this.sceneState.currentScanKey;
         
         // Find scan by scan_id or scan_date
@@ -1147,39 +1174,51 @@ class WalkthroughApp {
 
         let targetPano = null;
         if (targetScan.panos.length > 0) {
-            targetPano = targetScan.panos[0];
-            
-            // 4D Historical Switch: preserve exact world position & camera heading
-            if (this.sceneState.currentPano) {
-                const maxDist = (this.sceneState.projectData.settings && this.sceneState.projectData.settings.max_autostack_distance) || 10.0;
-                const result = AutoStackManager.findNearestPanoWithDistance(
-                    this.sceneState.currentPano,
+            if (preferredTarget) {
+                targetPano = AutoStackManager.findNearestPano(
+                    preferredTarget,
                     targetScan.panos,
-                    maxDist
-                );
+                    99999.0
+                ) || targetScan.panos[0];
+            } else {
+                targetPano = targetScan.panos[0];
                 
-                if (result && result.pano) {
-                    targetPano = result.pano;
-                } else {
-                    const best = result ? result.bestOutOfRange : null;
-                    const distStr = result && result.distance !== Infinity ? `${result.distance.toFixed(1)}m` : 'far away';
-                    const allowFallback = this.sceneState.projectData.settings && this.sceneState.projectData.settings.autostack_fallback !== false;
-                    const proceed = allowFallback && best && confirm(
-                        `Nearest scan on this date is ${distStr} away (threshold: ${maxDist}m).\n\nJump to closest viewpoint on this floor anyway?`
+                // 4D Historical Switch: preserve exact world position & camera heading
+                if (this.sceneState.currentPano) {
+                    const maxDist = (this.sceneState.projectData.settings && this.sceneState.projectData.settings.max_autostack_distance) || 10.0;
+                    const result = AutoStackManager.findNearestPanoWithDistance(
+                        this.sceneState.currentPano,
+                        targetScan.panos,
+                        maxDist
                     );
-                    if (proceed && best) {
-                        targetPano = best;
+                    
+                    if (result && result.pano) {
+                        targetPano = result.pano;
                     } else {
-                        this.showToast(`No matching viewpoint within ${maxDist}m — switch canceled`, 'warn');
-                        const dateSelect = document.getElementById('scan-date-selector');
-                        if (dateSelect) dateSelect.value = prevKey || '';
-                        return;
+                        const best = result ? result.bestOutOfRange : null;
+                        const distStr = result && result.distance !== Infinity ? `${result.distance.toFixed(1)}m` : 'far away';
+                        const allowFallback = this.sceneState.projectData.settings && this.sceneState.projectData.settings.autostack_fallback !== false;
+                        const proceed = allowFallback && best && confirm(
+                            `Nearest scan on this date is ${distStr} away (threshold: ${maxDist}m).\n\nJump to closest viewpoint on this floor anyway?`
+                        );
+                        if (proceed && best) {
+                            targetPano = best;
+                        } else {
+                            this.showToast(`No matching viewpoint within ${maxDist}m — switch canceled`, 'warn');
+                            const dateSelect = document.getElementById('scan-date-selector');
+                            if (dateSelect) dateSelect.value = prevKey || '';
+                            return;
+                        }
                     }
                 }
             }
         }
 
-        this.sceneState.currentScanKey = scanKey;
+        const resolvedKey = this.getScanKey(targetScan);
+        if (prevKey !== resolvedKey) {
+            this.clearFloorplansCache();
+        }
+        this.sceneState.currentScanKey = resolvedKey;
         this.sceneState.currentScanDate = targetScan.scan_date;
         this.sceneState.currentScan = targetScan;
         
@@ -1213,7 +1252,7 @@ class WalkthroughApp {
             // Both the camera and the aligned panorama sphere operate in world coordinates.
             // Leaving cameraLon and cameraLat untouched guarantees the user remains facing
             // the exact same world direction (e.g. facing the bathroom vanity) across historical dates.
-            this.goToPano(targetPano.id);
+            await this.goToPano(targetPano.id);
         }
     }
 
@@ -1234,9 +1273,11 @@ class WalkthroughApp {
     }
 
     async goToPano(panoId) {
+        if (!this.sceneState.currentScan) return;
         const pano = this.sceneState.currentScan.panos.find(p => p.id === panoId);
         if (!pano) return;
-        
+
+        const reqSeq = ++this._panoRequestSeq;
         this.sceneState.currentPano = pano;
 
         // Automatically switch active floor when walking up/down stairs across the midpoint
@@ -1249,18 +1290,26 @@ class WalkthroughApp {
         this.renderer.alignPointCloud(pano.position);
         
         // Align panorama sphere and nav markers rotation to match scanner pose coordinates
-        this.renderer.alignPanoSphere(pano.rotation);
+        this.renderer.alignPanoSphere(pano.rotation, pano.is_level !== false);
         
         const scanDirRel = this.getScanDir(this.sceneState.currentScan);
         const imgPath = `${this.sceneState.projectPath}/${scanDirRel}/${pano.image_path}`.replace(/\\/g, '/');
-        const res = await window.electronAPI.readFileBin(imgPath);
-        if (res.success && res.data) {
-            const blob = new Blob([res.data], { type: 'image/jpeg' });
-            const blobUrl = URL.createObjectURL(blob);
-            this.renderer.updatePanoTexture(blobUrl);
+
+        if (this.renderer.hasCachedTexture(imgPath)) {
+            this.renderer.updatePanoTexture(null, null, imgPath);
         } else {
-            console.error("Failed to load panorama image natively:", imgPath, res.error);
+            const res = await window.electronAPI.readFileBin(imgPath);
+            if (reqSeq !== this._panoRequestSeq) return; // Stale navigation request
+            if (res.success && res.data) {
+                const blob = new Blob([res.data], { type: 'image/jpeg' });
+                const blobUrl = URL.createObjectURL(blob);
+                this.renderer.updatePanoTexture(blobUrl, null, imgPath);
+            } else {
+                console.error("Failed to load panorama image natively:", imgPath, res.error);
+            }
         }
+
+        if (reqSeq !== this._panoRequestSeq) return;
 
         // Update nav rings and keyplan active node markers
         this.navigation.updateNavMarkers(this.sceneState.currentPano, this.sceneState.currentScan.panos);
@@ -1269,16 +1318,17 @@ class WalkthroughApp {
         // Preserve camera viewing direction orientation
         this.renderer.updateCamera(this.sceneState.cameraLat, this.sceneState.cameraLon);
 
-        // Efficiency: prefetch neighboring panorama images
+        // Efficiency: prefetch neighboring panorama images into stable-keyed LRU cache
         if (pano.neighbors && pano.neighbors.length > 0) {
             for (const nid of pano.neighbors.slice(0, 4)) {
                 const np = this.sceneState.currentScan.panos.find(p => p.id === nid);
                 if (np) {
                     const nPath = `${this.sceneState.projectPath}/${scanDirRel}/${np.image_path}`.replace(/\\/g, '/');
+                    if (this.renderer.hasCachedTexture(nPath)) continue;
                     window.electronAPI.readFileBin(nPath).then(nRes => {
                         if (nRes && nRes.success && nRes.data) {
                             const nBlob = new Blob([nRes.data], { type: 'image/jpeg' });
-                            this.renderer.prefetchPanoTexture(URL.createObjectURL(nBlob));
+                            this.renderer.prefetchPanoTexture(URL.createObjectURL(nBlob), nPath);
                         }
                     }).catch(() => {});
                 }
@@ -1293,25 +1343,40 @@ class WalkthroughApp {
         const floorPanos = this.sceneState.currentScan.panos.filter(p => p.floor_id === this.sceneState.currentFloorId);
         const floor = this.sceneState.currentScan.floors.find(f => f.id === this.sceneState.currentFloorId);
         const floorId = this.sceneState.currentFloorId;
+        const fpKey = this.getFloorplanCacheKey(floorId);
 
-        // Auto-load calibrated keyplan image if present on floor metadata
-        if (!this.floorplans[floorId] && floor && floor.keyplan_path) {
+        // Auto-load calibrated keyplan image if present on floor metadata (deduplicated)
+        if (!this.floorplans[fpKey] && !this.floorplanLoading.has(fpKey) && floor && floor.keyplan_path) {
+            this.floorplanLoading.add(fpKey);
             const scanDirRel = this.getScanDir(this.sceneState.currentScan);
             const kpAbs = `${this.sceneState.projectPath}/${scanDirRel}/${floor.keyplan_path}`.replace(/\\/g, '/');
             window.electronAPI.readFileBin(kpAbs).then(res => {
                 if (res && res.success && res.data) {
                     const blob = new Blob([res.data], { type: 'image/png' });
+                    const blobUrl = URL.createObjectURL(blob);
                     const img = new Image();
                     img.onload = () => {
-                        this.floorplans[floorId] = img;
-                        this.renderKeyplan();
+                        URL.revokeObjectURL(blobUrl);
+                        this.floorplanLoading.delete(fpKey);
+                        if (this.getFloorplanCacheKey(floorId) === fpKey) {
+                            this.floorplans[fpKey] = img;
+                            this.renderKeyplan();
+                        }
                     };
-                    img.src = URL.createObjectURL(blob);
+                    img.onerror = () => {
+                        URL.revokeObjectURL(blobUrl);
+                        this.floorplanLoading.delete(fpKey);
+                    };
+                    img.src = blobUrl;
+                } else {
+                    this.floorplanLoading.delete(fpKey);
                 }
-            }).catch(() => {});
+            }).catch(() => {
+                this.floorplanLoading.delete(fpKey);
+            });
         }
 
-        const fpImg = this.floorplans[floorId];
+        const fpImg = this.floorplans[fpKey];
         const off = floor ? floor.fpOffset : null;
         const sc = floor ? floor.fpScale : null;
         const wb = floor ? floor.world_bounds : null;
@@ -1339,27 +1404,29 @@ class WalkthroughApp {
         if (!b) return;
 
         this.sceneState.activeBookmark = name;
-        
+        const targetScanKey = b.scan_key || b.scan_date;
         const dateSelect = document.getElementById('scan-date-selector');
-        if (dateSelect) dateSelect.value = b.scan_date;
-        
-        await this.loadScan(b.scan_date);
-        
-        const closest = AutoStackManager.findNearestPano(
-            { position: b.position, floor_id: b.floor_id },
-            this.sceneState.currentScan.panos,
-            99999.0
-        );
-        
-        if (closest) {
-            const fSelect = document.getElementById('floor-selector');
-            if (fSelect) fSelect.value = closest.floor_id;
-            this.setFloor(closest.floor_id);
-            this.goToPano(closest.id);
+        if (dateSelect) dateSelect.value = targetScanKey;
+
+        // Apply bookmark camera heading before jumping so goToPano renders the exact view once
+        if (b.rotation && b.rotation.length >= 2) {
+            this.sceneState.cameraLon = b.rotation[0];
+            this.sceneState.cameraLat = b.rotation[1];
         }
-        
-        this.sceneState.cameraLon = b.rotation[0];
-        this.sceneState.cameraLat = b.rotation[1];
+
+        const targetRef = { position: b.position, floor_id: b.floor_id };
+        if (this.sceneState.currentScanKey !== targetScanKey) {
+            await this.loadScan(targetScanKey, targetRef);
+        } else if (this.sceneState.currentScan) {
+            const closest = AutoStackManager.findNearestPano(
+                targetRef,
+                this.sceneState.currentScan.panos,
+                99999.0
+            );
+            if (closest) {
+                await this.goToPano(closest.id);
+            }
+        }
         this.renderer.updateCamera(this.sceneState.cameraLat, this.sceneState.cameraLon);
         this.renderKeyplan();
     }
@@ -1374,7 +1441,8 @@ class WalkthroughApp {
             this.sceneState.currentScanDate,
             this.sceneState.currentPano.position,
             [this.sceneState.cameraLon, this.sceneState.cameraLat],
-            this.sceneState.currentFloorId
+            this.sceneState.currentFloorId,
+            this.sceneState.currentScanKey
         );
 
         this.updateBookmarksSelector();
@@ -1416,39 +1484,56 @@ class WalkthroughApp {
         const fov = this.renderer.camera.fov + event.deltaY * 0.05;
         this.renderer.camera.fov = THREE.MathUtils.clamp(fov, 30, 100);
         this.renderer.camera.updateProjectionMatrix();
+        this.renderer.requestRender();
+    }
+
+    _updateMouseNDC(event) {
+        const rect = this.container.getBoundingClientRect();
+        this.mouse.x = ((event.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+        this.mouse.y = -((event.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+    }
+
+    _animateTransitionToPano(panoId) {
+        if (this._navTween) {
+            this._navTween.kill();
+            this._navTween = null;
+        }
+        const restoreFov = this.renderer.camera.fov;
+        const targetFov = Math.max(30, Math.min(restoreFov - 25, 45));
+        this._navTween = gsap.to(this.renderer.camera, {
+            duration: 0.35,
+            fov: targetFov,
+            onUpdate: () => {
+                this.renderer.camera.updateProjectionMatrix();
+                this.renderer.requestRender();
+            },
+            onComplete: () => {
+                this._navTween = null;
+                this.goToPano(panoId);
+                this.renderer.camera.fov = restoreFov;
+                this.renderer.camera.updateProjectionMatrix();
+                this.renderer.requestRender();
+            }
+        });
     }
 
     onClick(event) {
         if (this.controls.isDragging) return;
         
-        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
-        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
-
+        this._updateMouseNDC(event);
         this.raycaster.setFromCamera(this.mouse, this.renderer.camera);
 
         const intersects = this.raycaster.intersectObjects(this.renderer.navMarkersGroup.children);
         if (intersects.length > 0) {
             const nid = intersects[0].object.userData.panoId;
-            gsap.to(this.renderer.camera, { 
-                duration: 0.4, 
-                fov: 30, 
-                onUpdate: () => this.renderer.camera.updateProjectionMatrix(), 
-                onComplete: () => {
-                    this.goToPano(nid);
-                    this.renderer.camera.fov = 75;
-                    this.renderer.camera.updateProjectionMatrix();
-                }
-            });
+            this._animateTransitionToPano(nid);
         }
     }
 
     onDblClick(event) {
         if (!this.sceneState.currentPano || !this.sceneState.currentScan) return;
         
-        // Calculate mouse coordinates in normalized device space
-        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
-        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
-        
+        this._updateMouseNDC(event);
         this.raycaster.setFromCamera(this.mouse, this.renderer.camera);
         const clickDir = this.raycaster.ray.direction.clone();
         
@@ -1481,16 +1566,7 @@ class WalkthroughApp {
         });
         
         if (bestNeighbor) {
-            gsap.to(this.renderer.camera, { 
-                duration: 0.4, 
-                fov: 30, 
-                onUpdate: () => this.renderer.camera.updateProjectionMatrix(), 
-                onComplete: () => {
-                    this.goToPano(bestNeighbor);
-                    this.renderer.camera.fov = 75;
-                    this.renderer.camera.updateProjectionMatrix();
-                }
-            });
+            this._animateTransitionToPano(bestNeighbor);
         }
     }
 

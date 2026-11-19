@@ -537,11 +537,11 @@ def load_point_cloud(path, max_points=8_000_000, up_axis="z"):
 # =====================================================================================
 
 def voxel_downsample(pc, voxel):
-    """Keeps the first point per voxel (fast, colour-preserving)."""
+    """Keeps the first point per voxel (fast, colour-preserving, collision-free)."""
     if voxel <= 0 or len(pc) == 0:
         return pc
-    q = np.floor((pc.pts - pc.pts.min(axis=0)) / voxel).astype(np.int64)
-    key = (q[:, 0] * 73856093) ^ (q[:, 1] * 19349663) ^ (q[:, 2] * 83492791)
+    q = np.ascontiguousarray(np.floor((pc.pts - pc.pts.min(axis=0)) / voxel), dtype=np.int64)
+    key = q.view(np.dtype((np.void, q.dtype.itemsize * 3))).ravel()
     _, idx = np.unique(key, return_index=True)
     return pc.subset(np.sort(idx))
 
@@ -866,9 +866,11 @@ def render_keyplan(pts, slab, out_path, mpp=KEYPLAN_MPP, max_px=KEYPLAN_MAX_PX, 
     lo = np.percentile(ref, 0.1, axis=0) - margin
     hi = np.percentile(ref, 99.9, axis=0) + margin
     ext = float(max(hi[0] - lo[0], hi[1] - lo[1]))
+    if ext <= 0.0:
+        return None
     mpp = max(mpp, ext / max_px)
-    w = int(math.ceil((hi[0] - lo[0]) / mpp))
-    h = int(math.ceil((hi[1] - lo[1]) / mpp))
+    w = max(1, int(math.ceil((hi[0] - lo[0]) / mpp)))
+    h = max(1, int(math.ceil((hi[1] - lo[1]) / mpp)))
     min_x, max_y = float(lo[0]), float(hi[1])
     max_x, min_y = min_x + w * mpp, max_y - h * mpp
 
@@ -1326,12 +1328,36 @@ def matrix_to_list(T):
 # 9. AV Spatial Bundle v1.1 import / export & input detection
 # =====================================================================================
 
+def _safe_extract_zip(zip_path, dst_dir):
+    dst = Path(dst_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    dst_resolved = dst.resolve()
+    with zipfile.ZipFile(zip_path) as z:
+        for member in z.infolist():
+            target = (dst / member.filename).resolve()
+            try:
+                target.relative_to(dst_resolved)
+            except ValueError:
+                continue  # zip-slip guard
+            z.extract(member, dst)
+    return dst
+
+
 def read_bundle_manifest(path):
     p = Path(path)
-    if p.is_dir():
-        p = p / BUNDLE_FILENAME
-    with open(p, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    if p.is_file() and p.suffix.lower() == ".zip":
+        with zipfile.ZipFile(p) as z:
+            matches = [n for n in z.namelist() if Path(n).name.lower() == BUNDLE_FILENAME]
+            if not matches:
+                raise ValueError(f"ZIP archive does not contain {BUNDLE_FILENAME}")
+            matches.sort(key=len)
+            with z.open(matches[0]) as f:
+                data = json.load(f)
+    else:
+        if p.is_dir():
+            p = p / BUNDLE_FILENAME
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
     fmt = data.get("format", "av_spatial_bundle")
     if fmt not in ("av_spatial_bundle", "av_walkthrough_bundle"):
         raise ValueError(f"Unknown bundle format '{fmt}'")
@@ -1339,54 +1365,74 @@ def read_bundle_manifest(path):
 
 
 def import_bundle_into(bundle_json, scan_dir):
-    """Copies a bundle's panos/floors/cache into scan_dir. Returns normalized scan fields."""
-    bpath, data = read_bundle_manifest(bundle_json)
-    root = bpath.parent
-    scan_dir = Path(scan_dir)
-    scan_dir.mkdir(parents=True, exist_ok=True)
-    panos = data.get("panos") or data.get("stations") or []
-    if not panos:
-        raise ValueError("Bundle contains no panos/stations")
-    floors = data.get("floors") or [{"id": 1, "name": "Level 1"}]
+    """Copies a bundle's panos/floors/cache into scan_dir (supports folder, JSON, or .zip). Returns normalized scan fields."""
+    import tempfile
+    src_path = Path(bundle_json)
+    tmp_dir = None
+    try:
+        if src_path.is_file() and src_path.suffix.lower() == ".zip":
+            tmp_dir = tempfile.mkdtemp(prefix="av_bundle_zip_")
+            extracted = _safe_extract_zip(src_path, tmp_dir)
+            found = sorted(extracted.rglob(BUNDLE_FILENAME), key=lambda x: len(x.parts))
+            if not found:
+                raise ValueError(f"ZIP archive does not contain {BUNDLE_FILENAME}")
+            bpath, data = read_bundle_manifest(found[0])
+        else:
+            bpath, data = read_bundle_manifest(src_path)
 
-    def copy_rel(rel):
-        if not rel:
-            return rel
-        src = (root / rel).resolve()
-        rel_clean = Path(rel).as_posix().lstrip("./")
-        dst = scan_dir / rel_clean
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if src.exists() and src != dst.resolve():
-            shutil.copy2(src, dst)
-        return rel_clean
+        root = bpath.parent
+        scan_dir = Path(scan_dir)
+        scan_dir.mkdir(parents=True, exist_ok=True)
+        panos = data.get("panos") or data.get("stations") or []
+        if not panos:
+            raise ValueError("Bundle contains no panos/stations")
+        floors = data.get("floors") or [{"id": 1, "name": "Level 1"}]
 
-    for p in panos:
-        p["image_path"] = copy_rel(p.get("image_path") or p.get("image"))
-        p.setdefault("neighbors", [])
-        p.setdefault("rotation", [0.0, 0.0, 0.0, 1.0])
-        p.setdefault("floor_id", 1)
-        p.pop("image", None)
-    for f in floors:
-        if f.get("keyplan_path"):
-            f["keyplan_path"] = copy_rel(f["keyplan_path"])
-    pc = data.get("point_cloud") or {}
-    lod0 = pc.get("lod0") if isinstance(pc, dict) else None
-    lod0 = lod0 or data.get("lod0_path") or data.get("point_cloud_cache")
-    lod0_rel = copy_rel(lod0) if lod0 else ""
-    if lod0_rel and not (scan_dir / lod0_rel).exists():
-        lod0_rel = ""
-    T = data.get("transform_to_project")
-    return {
-        "panos": panos,
-        "floors": floors,
-        "lod0_rel": lod0_rel,
-        "scan_id": data.get("scan_id"),
-        "scan_date": data.get("scan_date"),
-        "transform_to_project": T if (T and len(T) == 16) else None,
-        "nav_graph": data.get("nav_graph", "bundle"),
-        "producer": data.get("producer", {}),
-        "project_id": data.get("project_id"),
-    }
+        def copy_rel(rel):
+            if not rel:
+                return rel
+            src = (root / rel).resolve()
+            try:
+                src.relative_to(root.resolve())
+            except ValueError:
+                raise ValueError(f"Bundle path escapes bundle root: {rel}")
+            rel_clean = Path(rel).as_posix().lstrip("./")
+            dst = scan_dir / rel_clean
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if src.exists() and src != dst.resolve():
+                shutil.copy2(src, dst)
+            return rel_clean
+
+        for p in panos:
+            p["image_path"] = copy_rel(p.get("image_path") or p.get("image"))
+            p.setdefault("neighbors", [])
+            p.setdefault("rotation", [0.0, 0.0, 0.0, 1.0])
+            p.setdefault("floor_id", 1)
+            p.pop("image", None)
+        for f in floors:
+            if f.get("keyplan_path"):
+                f["keyplan_path"] = copy_rel(f["keyplan_path"])
+        pc = data.get("point_cloud") or {}
+        lod0 = pc.get("lod0") if isinstance(pc, dict) else None
+        lod0 = lod0 or data.get("lod0_path") or data.get("point_cloud_cache")
+        lod0_rel = copy_rel(lod0) if lod0 else ""
+        if lod0_rel and not (scan_dir / lod0_rel).exists():
+            lod0_rel = ""
+        T = data.get("transform_to_project")
+        return {
+            "panos": panos,
+            "floors": floors,
+            "lod0_rel": lod0_rel,
+            "scan_id": data.get("scan_id"),
+            "scan_date": data.get("scan_date"),
+            "transform_to_project": T if (T and len(T) == 16) else None,
+            "nav_graph": data.get("nav_graph", "bundle"),
+            "producer": data.get("producer", {}),
+            "project_id": data.get("project_id"),
+        }
+    finally:
+        if tmp_dir and os.path.exists(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def write_bundle_manifest(scan_dir, scan_entry, project_id=None, producer="AV Showcase"):

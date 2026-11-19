@@ -323,6 +323,89 @@ def test_bundle_import_export():
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_zip_bundle_import():
+    print("Testing AV Spatial Bundle v1.1 ZIP archive detection & import...")
+    import zipfile
+    tmp_dir = Path(tempfile.mkdtemp(prefix="av_test_zip_bundle_"))
+    try:
+        src_bundle_dir = tmp_dir / "nested_bundle"
+        (src_bundle_dir / "panos").mkdir(parents=True)
+        (src_bundle_dir / "floors").mkdir(parents=True)
+        (src_bundle_dir / "cache").mkdir(parents=True)
+
+        with open(src_bundle_dir / "panos" / "pano_000.jpg", "wb") as f:
+            f.write(b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xDB")
+        with open(src_bundle_dir / "floors" / "floor_1_keyplan.png", "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n")
+        ws.save_lod0(src_bundle_dir / "cache" / "lod0.bin", np.array([[1.0, 2.0, 3.0]]), np.array([[0, 255, 0]], dtype=np.uint8))
+
+        manifest = {
+            "format": "av_spatial_bundle",
+            "schema_version": "1.1",
+            "scan_id": "Zip_Bundle_Scan",
+            "scan_date": "2026-05-01",
+            "point_cloud": {"lod0": "cache/lod0.bin", "format": "av_lod0_v1"},
+            "floors": [{"id": 1, "name": "Level 1", "keyplan_path": "floors/floor_1_keyplan.png"}],
+            "panos": [{"id": "pano_000", "position": [1.0, 2.0, 1.6], "rotation": [0, 0, 0, 1], "floor_id": 1, "image_path": "panos/pano_000.jpg", "neighbors": []}]
+        }
+        with open(src_bundle_dir / ws.BUNDLE_FILENAME, "w", encoding="utf-8") as f:
+            json.dump(manifest, f)
+
+        zip_path = tmp_dir / "scan_bundle.zip"
+        with zipfile.ZipFile(zip_path, "w") as z:
+            for item in src_bundle_dir.rglob("*"):
+                if item.is_file():
+                    z.write(item, arcname=f"bundle_root/{item.relative_to(src_bundle_dir)}")
+
+        detected = ws.detect_input(str(zip_path))
+        assert detected.get("type") == "AV Spatial Bundle", f"Unexpected detection: {detected}"
+
+        project_dir = tmp_dir / "zip_target_project"
+        mgr = IngestionManager(str(project_dir), "Zip Target Project")
+        mgr.import_spatial_bundle(str(zip_path))
+
+        with open(project_dir / "project.avproj", "r", encoding="utf-8") as f:
+            proj = json.load(f)
+        assert len(proj["scans"]) == 1
+        s = proj["scans"][0]
+        assert s["scan_id"] == "Zip_Bundle_Scan"
+        assert (project_dir / s["scan_dir"] / "panos" / "pano_000.jpg").exists()
+        assert (project_dir / s["scan_dir"] / "cache" / "lod0.bin").exists()
+        print("  [PASS] ZIP AV Spatial Bundle detected & imported cleanly")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_edge_cases_and_validation():
+    print("Testing edge cases (keyplan zero-extent, voxel downsample, validate_file_type)...")
+    import app as backend_app
+
+    # 1. validate_file_type for e57 and csv
+    backend_app.validate_file_type("poses.csv", "csv")
+    backend_app.validate_file_type("poses.txt", "csv")
+    try:
+        backend_app.validate_file_type("wrong.jpg", "csv")
+        assert False, "Expected ValueError for invalid CSV extension"
+    except ValueError:
+        pass
+
+    # 2. render_keyplan with zero-extent (identical XY) and margin=0 should return None without crashing
+    degen_pts = np.tile(np.array([[1.0, 2.0, 1.0]], dtype=np.float32), (100, 1))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="av_test_edge_"))
+    try:
+        res = ws.render_keyplan(degen_pts, 0.0, tmp_dir / "degen.png", margin=0.0)
+        assert res is None, f"Expected None for zero-extent keyplan, got {res}"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # 3. voxel_downsample preserves distinct voxels without hash collisions
+    grid_pts = np.array([[i * 0.1, j * 0.1, 0.0] for i in range(10) for j in range(10)], dtype=np.float32)
+    pc = ws.PointCloud(grid_pts)
+    ds = ws.voxel_downsample(pc, 0.05)
+    assert len(ds) == 100, f"Expected 100 distinct voxels, got {len(ds)}"
+    print("  [PASS] Edge cases and file-type validation verified")
+
+
 def main():
     print("==========================================================")
     print("  AV SHOWCASE INTEROPERABILITY & MATH VERIFICATION SUITE  ")
@@ -333,8 +416,10 @@ def main():
     test_point_cloud_walkthrough_synthesis()
     test_4dof_registration()
     test_bundle_import_export()
+    test_zip_bundle_import()
+    test_edge_cases_and_validation()
     print("==========================================================")
-    print("  ALL 6 INTEROPERABILITY TESTS PASSED WITH 100% SUCCESS   ")
+    print("  ALL 8 INTEROPERABILITY TESTS PASSED WITH 100% SUCCESS   ")
     print("==========================================================")
 
 

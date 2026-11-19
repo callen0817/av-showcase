@@ -93,8 +93,9 @@ export class ProjectManager {
      * @param {number[]} position - Python coordinate [x, y, z]
      * @param {number[]} rotation - Camera yaw/pitch angles [lon, lat]
      * @param {number} floorId - Associated floor index
+     * @param {string} [scanKey] - Unique scan_id (falls back to scanDate)
      */
-    addBookmark(name, scanDate, position, rotation, floorId) {
+    addBookmark(name, scanDate, position, rotation, floorId, scanKey = null) {
         if (!this.projectData) return;
 
         // Strip existing bookmark with same name if exists
@@ -102,6 +103,7 @@ export class ProjectManager {
 
         const bookmark = {
             name,
+            scan_key: scanKey || scanDate,
             scan_date: scanDate,
             position: [...position],
             rotation: [...rotation],
@@ -129,9 +131,12 @@ export class ProjectManager {
         const logPath = `${this.projectPath}/logs/autosave.log`.replace(/\\/g, '/');
         const timestamp = new Date().toISOString();
         const logLine = `[${timestamp}] ${message}\n`;
-        // Append log line
-        const readRes = await window.electronAPI.readFile(logPath);
-        const existing = readRes.success ? readRes.data : "";
-        await window.electronAPI.writeFile(logPath, existing + logLine);
+        if (window.electronAPI && typeof window.electronAPI.appendFile === 'function') {
+            await window.electronAPI.appendFile(logPath, logLine);
+        } else {
+            const readRes = await window.electronAPI.readFile(logPath);
+            const existing = readRes.success ? readRes.data : "";
+            await window.electronAPI.writeFile(logPath, existing + logLine);
+        }
     }
 }

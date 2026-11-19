@@ -1,17 +1,34 @@
 import sys
 import json
 import os
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import tempfile
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import threading
 import logging
 import traceback
 from pathlib import Path
 
+def _resolve_log_file():
+    log_dir = os.environ.get("AV_SHOWCASE_LOG_DIR")
+    if log_dir:
+        try:
+            Path(log_dir).mkdir(parents=True, exist_ok=True)
+            return str(Path(log_dir) / "av_backend.log")
+        except OSError:
+            pass
+    try:
+        candidate = Path("av_backend.log")
+        with open(candidate, "a", encoding="utf-8"):
+            pass
+        return str(candidate)
+    except OSError:
+        return str(Path(tempfile.gettempdir()) / "av_backend.log")
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler("av_backend.log", mode='a', encoding='utf-8'),
+        logging.FileHandler(_resolve_log_file(), mode='a', encoding='utf-8'),
         logging.StreamHandler()
     ]
 )
@@ -24,38 +41,50 @@ logging.info("AV Showcase Backend v2.0 Starting Up (AV Spatial Bundle v1.1)...")
 from ingestion import IngestionManager
 import walkthrough_synth as ws
 
-# Global state to track background ingestion progress
+# Thread-safe global state to track background ingestion progress
+progress_lock = threading.Lock()
 progress_state = {
     "status": "idle",
     "progress": 0,
     "message": ""
 }
 
-def update_progress(progress, message, status="processing"):
-    global progress_state
-    logging.info(f"Progress update: {progress}% - {message}")
-    progress_state["progress"] = progress
-    progress_state["message"] = message
-    progress_state["status"] = status
+def get_progress_snapshot():
+    with progress_lock:
+        return dict(progress_state)
 
-def reset_progress():
-    global progress_state
-    progress_state = {"status": "processing", "progress": 0, "message": "Starting processing..."}
+def update_progress(progress, message, status="processing"):
+    logging.info(f"Progress update: {progress}% - {message}")
+    with progress_lock:
+        progress_state["progress"] = progress
+        progress_state["message"] = message
+        progress_state["status"] = status
+
+def try_begin_ingestion():
+    with progress_lock:
+        if progress_state["status"] == "processing":
+            return False
+        progress_state["status"] = "processing"
+        progress_state["progress"] = 0
+        progress_state["message"] = "Starting processing..."
+        return True
 
 def validate_file_type(filepath, expected_type):
-    if not filepath: return
-    ext = filepath.lower().split('.')[-1]
+    if not filepath:
+        return
+    ext = Path(filepath).suffix.lower().lstrip('.')
     if expected_type == "e57" and ext != "e57":
         raise ValueError(f"Selected type requires an E57 file, but got '.{ext}' ({os.path.basename(filepath)})")
     if expected_type == "xyz" and ext != "xyz":
         raise ValueError(f"Selected type requires an XYZ file, but got '.{ext}' ({os.path.basename(filepath)})")
-    if expected_type == "las" and ext not in ["las", "laz"]:
+    if expected_type == "las" and ext not in ("las", "laz"):
         raise ValueError(f"Selected type requires a LAS or LAZ file, but got '.{ext}' ({os.path.basename(filepath)})")
+    if expected_type == "csv" and ext not in ("csv", "txt"):
+        raise ValueError(f"Selected type requires a CSV/TXT pose file, but got '.{ext}' ({os.path.basename(filepath)})")
 
 
 class RestRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
-        global progress_state
         content_length = int(self.headers.get('Content-Length', 0))
         post_data = self.rfile.read(content_length) if content_length > 0 else b'{}'
         
@@ -68,7 +97,7 @@ class RestRequestHandler(BaseHTTPRequestHandler):
         endpoint = self.path
         
         if endpoint == '/api/status':
-            self._send_response(200, progress_state)
+            self._send_response(200, get_progress_snapshot())
             
         elif endpoint == '/api/detect':
             target_path = payload.get('path')
@@ -158,9 +187,10 @@ class RestRequestHandler(BaseHTTPRequestHandler):
                     self._send_response(500, {"error": msg})
                 return
 
-            reset_progress()
-
             def run_worker(target_fn, desc):
+                if not try_begin_ingestion():
+                    self._send_response(409, {"error": "Another ingestion job is already in progress. Please wait for it to finish."})
+                    return False
                 def worker():
                     try:
                         update_progress(5, f"Initializing {desc}...")
@@ -173,84 +203,88 @@ class RestRequestHandler(BaseHTTPRequestHandler):
                 t = threading.Thread(target=worker)
                 t.daemon = True
                 t.start()
+                return True
 
-            if scantype == 'AV Spatial Bundle':
-                bundle_target = source_path or e57_path
-                if not bundle_target:
-                    self._send_response(400, {"error": "Missing bundle JSON / zip file path"})
-                    return
-                def do_bundle():
-                    mgr = IngestionManager(project_dir, project_name)
-                    mgr.import_spatial_bundle(bundle_target, scan_date=scan_date, scan_label=scan_label,
-                                              import_mode=import_mode, progress_cb=update_progress)
-                run_worker(do_bundle, "AV Spatial Bundle Importer")
-                self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
+            try:
+                if scantype == 'AV Spatial Bundle':
+                    bundle_target = source_path or e57_path
+                    if not bundle_target:
+                        self._send_response(400, {"error": "Missing bundle JSON / zip file path"})
+                        return
+                    def do_bundle():
+                        mgr = IngestionManager(project_dir, project_name)
+                        mgr.import_spatial_bundle(bundle_target, scan_date=scan_date, scan_label=scan_label,
+                                                  import_mode=import_mode, progress_cb=update_progress)
+                    if run_worker(do_bundle, "AV Spatial Bundle Importer"):
+                        self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
 
-            elif scantype == 'Raw Point Cloud':
-                cloud_target = source_path or e57_path
-                if not cloud_target:
-                    self._send_response(400, {"error": "Missing point cloud file path (.ply, .las, .laz, .pcd, .xyz, .obj, .e57)"})
-                    return
-                def do_cloud():
-                    mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
-                    mgr.process_point_cloud(cloud_target, scan_date, scan_label=scan_label, import_mode=import_mode,
-                                            auto_align=auto_align, station_spacing=station_spacing, up_axis=up_axis,
-                                            pano_width=pano_width, progress_cb=update_progress)
-                run_worker(do_cloud, "Universal Point Cloud Synthesizer")
-                self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
+                elif scantype == 'Raw Point Cloud':
+                    cloud_target = source_path or e57_path
+                    if not cloud_target:
+                        self._send_response(400, {"error": "Missing point cloud file path (.ply, .las, .laz, .pcd, .xyz, .obj, .e57)"})
+                        return
+                    def do_cloud():
+                        mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
+                        mgr.process_point_cloud(cloud_target, scan_date, scan_label=scan_label, import_mode=import_mode,
+                                                auto_align=auto_align, station_spacing=station_spacing, up_axis=up_axis,
+                                                pano_width=pano_width, progress_cb=update_progress)
+                    if run_worker(do_cloud, "Universal Point Cloud Synthesizer"):
+                        self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
 
-            elif scantype == 'Matterport MatterPak':
-                pak_target = source_path or panos_path or e57_path
-                if not pak_target:
-                    self._send_response(400, {"error": "Missing MatterPak zip or folder path"})
-                    return
-                def do_pak():
-                    mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
-                    mgr.process_matterpak(pak_target, scan_date, scan_label=scan_label, import_mode=import_mode,
-                                          auto_align=auto_align, station_spacing=station_spacing, pano_width=pano_width,
-                                          progress_cb=update_progress)
-                run_worker(do_pak, "Matterport MatterPak Importer")
-                self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
+                elif scantype == 'Matterport MatterPak':
+                    pak_target = source_path or panos_path or e57_path
+                    if not pak_target:
+                        self._send_response(400, {"error": "Missing MatterPak zip or folder path"})
+                        return
+                    def do_pak():
+                        mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
+                        mgr.process_matterpak(pak_target, scan_date, scan_label=scan_label, import_mode=import_mode,
+                                              auto_align=auto_align, station_spacing=station_spacing, pano_width=pano_width,
+                                              progress_cb=update_progress)
+                    if run_worker(do_pak, "Matterport MatterPak Importer"):
+                        self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
 
-            elif scantype == 'Structured E57':
-                if not e57_path or not scan_date:
-                    self._send_response(400, {"error": "Missing e57_path or scan_date"})
-                    return
-                validate_file_type(e57_path, "e57")
-                def do_e57():
-                    mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
-                    mgr.process_structured_e57(e57_path, scan_date, scan_label=scan_label, import_mode=import_mode,
-                                               description="Structured E57 Ingest", auto_align=auto_align, progress_cb=update_progress)
-                run_worker(do_e57, "Structured E57 Engine")
-                self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
+                elif scantype == 'Structured E57':
+                    if not e57_path or not scan_date:
+                        self._send_response(400, {"error": "Missing e57_path or scan_date"})
+                        return
+                    validate_file_type(e57_path, "e57")
+                    def do_e57():
+                        mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
+                        mgr.process_structured_e57(e57_path, scan_date, scan_label=scan_label, import_mode=import_mode,
+                                                   description="Structured E57 Ingest", auto_align=auto_align, progress_cb=update_progress)
+                    if run_worker(do_e57, "Structured E57 Engine"):
+                        self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
 
-            elif scantype == 'E57 + Panos Folder':
-                if not e57_path or not panos_path or not scan_date:
-                    self._send_response(400, {"error": "Missing e57_path, panos_path, or scan_date"})
-                    return
-                validate_file_type(e57_path, "e57")
-                def do_panos():
-                    mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
-                    mgr.process_e57_plus_panos(e57_path, panos_path, scan_date, scan_label=scan_label, import_mode=import_mode,
-                                               auto_align=auto_align, progress_cb=update_progress)
-                run_worker(do_panos, "E57 + Panos Engine")
-                self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
+                elif scantype == 'E57 + Panos Folder':
+                    if not e57_path or not panos_path or not scan_date:
+                        self._send_response(400, {"error": "Missing e57_path, panos_path, or scan_date"})
+                        return
+                    validate_file_type(e57_path, "e57")
+                    def do_panos():
+                        mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
+                        mgr.process_e57_plus_panos(e57_path, panos_path, scan_date, scan_label=scan_label, import_mode=import_mode,
+                                                   auto_align=auto_align, progress_cb=update_progress)
+                    if run_worker(do_panos, "E57 + Panos Engine"):
+                        self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
 
-            elif scantype == 'E57 + Panos + CSV':
-                if not e57_path or not panos_path or not csv_path or not scan_date:
-                    self._send_response(400, {"error": "Missing e57_path, panos_path, csv_path, or scan_date"})
-                    return
-                validate_file_type(e57_path, "e57")
-                validate_file_type(csv_path, "csv")
-                def do_csv():
-                    mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
-                    mgr.process_e57_plus_panos(e57_path, panos_path, scan_date, scan_label=scan_label, csv_pose_file=csv_path,
-                                               import_mode=import_mode, auto_align=auto_align, progress_cb=update_progress)
-                run_worker(do_csv, "E57 + Panos + CSV Engine")
-                self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
+                elif scantype == 'E57 + Panos + CSV':
+                    if not e57_path or not panos_path or not csv_path or not scan_date:
+                        self._send_response(400, {"error": "Missing e57_path, panos_path, csv_path, or scan_date"})
+                        return
+                    validate_file_type(e57_path, "e57")
+                    validate_file_type(csv_path, "csv")
+                    def do_csv():
+                        mgr = IngestionManager(project_dir, project_name, floor_threshold=floor_threshold, floor_heights=floor_heights)
+                        mgr.process_e57_plus_panos(e57_path, panos_path, scan_date, scan_label=scan_label, csv_pose_file=csv_path,
+                                                   import_mode=import_mode, auto_align=auto_align, progress_cb=update_progress)
+                    if run_worker(do_csv, "E57 + Panos + CSV Engine"):
+                        self._send_response(200, {"status": "started", "project_dir": project_dir, "type": scantype})
 
-            else:
-                self._send_response(400, {"error": f"Unsupported scan type: {scantype}"})
+                else:
+                    self._send_response(400, {"error": f"Unsupported scan type: {scantype}"})
+            except ValueError as ve:
+                self._send_response(400, {"error": str(ve)})
 
         elif endpoint == '/api/align':
             mgr = IngestionManager("", "")
@@ -292,7 +326,7 @@ class RestRequestHandler(BaseHTTPRequestHandler):
 
 def run_server(port=8000):
     server_address = ('127.0.0.1', port)
-    httpd = HTTPServer(server_address, RestRequestHandler)
+    httpd = ThreadingHTTPServer(server_address, RestRequestHandler)
     print(f"AV Showcase Python backend listening on port {port}", flush=True)
     try:
         httpd.serve_forever()

@@ -202,6 +202,9 @@ def extract_e57_pointcloud(e57_path, target_points_per_scan=10000, logger=None):
     """Extracts downsampled points and colors from E57, filtering invalid states and (0,0,0)."""
     if logger is None:
         logger = logging.getLogger("import")
+    if pye57 is None:
+        logger.error("E57 support requires the optional package 'pye57' (pip install pye57).")
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
     logger.info(f"Extracting point cloud from E57: {e57_path}")
     try:
         e57 = pye57.E57(e57_path)
@@ -850,11 +853,11 @@ class IngestionManager:
             cloud_file, floorplans, manifest = ws.resolve_matterpak(pak_path, str(scan_dir))
             logger.info(f"MatterPak resolved: cloud={cloud_file}, {len(floorplans)} floorplans")
             
-            # Use point cloud pipeline on the resolved cloud
+            # Use point cloud pipeline on the resolved cloud (auto up-axis handles Y-up .obj MatterPaks)
             ok = self.process_point_cloud(
                 cloud_file, scan_date, scan_label=scan_id, import_mode="linked",
                 description=description, auto_align=auto_align,
-                station_spacing=station_spacing, up_axis="z", pano_width=pano_width,
+                station_spacing=station_spacing, up_axis="auto", pano_width=pano_width,
                 progress_cb=progress_cb
             )
             return ok
@@ -905,6 +908,8 @@ class IngestionManager:
         logger.info(f"e57_path: {e57_path}, import_mode: {import_mode}")
         
         try:
+            if pye57 is None:
+                raise RuntimeError("E57 support requires the optional package 'pye57' (pip install pye57)")
             if not os.path.exists(e57_path):
                 raise FileNotFoundError(f"E57 file not found: {e57_path}")
             
@@ -941,9 +946,15 @@ class IngestionManager:
             if total_images == 0:
                 logger.info("Structured E57 has 0 images2D -> falling back to universal point cloud synthesis at scan poses.")
                 pc = ws.load_e57(actual_import_path, max_points=6_000_000)
+                T, align_info = self._maybe_auto_align(pc.pts, scan_dir, auto_align=auto_align, progress_cb=progress_cb)
+                if not np.allclose(T, np.eye(4)):
+                    pc.pts = ws.transform_pts(pc.pts, T)
+                    if pc.scan_poses:
+                        ws.apply_transform_to_scan(pc.scan_poses, [], T)
                 poses = pc.scan_poses if (pc.scan_poses and len(pc.scan_poses) > 1) else None
+                floor_labels = [h.strip() for h in str(self.floor_heights).split(",") if h.strip()] if self.floor_heights else None
                 synth = ws.synthesize_walkthrough(
-                    pc, scan_dir, fixed_stations=poses, progress_cb=progress_cb, log=logger
+                    pc, scan_dir, fixed_stations=poses, progress_cb=progress_cb, log=logger, floor_names=floor_labels
                 )
                 panos = synth["panos"]
                 floors = synth["floors"]
@@ -951,7 +962,8 @@ class IngestionManager:
                 self._write_scan_to_project(
                     scan_date, description or "E57 Synthesized Walkthrough", panos, floors,
                     import_mode, source_import_path, lod0_rel,
-                    scan_id=scan_id, scan_dir_rel=scan_dir_rel, nav_graph="los_v1"
+                    scan_id=scan_id, scan_dir_rel=scan_dir_rel,
+                    transform_to_project=ws.matrix_to_list(T), nav_graph="los_v1"
                 )
                 logger.info("Structured E57 zero-image synthesis successful!")
                 return True
@@ -1076,6 +1088,14 @@ class IngestionManager:
             
             if progress_cb: progress_cb(80, "Extracting and downsampling 3D points...")
             pts, cols = extract_e57_pointcloud(actual_import_path, logger=logger)
+
+            T = ws.make_transform()
+            if len(pts) > 0:
+                T, align_info = self._maybe_auto_align(pts, scan_dir, auto_align=auto_align, progress_cb=progress_cb)
+                if not np.allclose(T, np.eye(4)):
+                    pts = ws.transform_pts(pts, T)
+                    panos, floors = ws.apply_transform_to_scan(panos, floors, T)
+                    logger.info(f"Applied baseline alignment to Structured E57: yaw={align_info.get('yaw_deg'):.2f} deg")
             
             cache_rel = ""
             if len(pts) > 0:
@@ -1110,7 +1130,8 @@ class IngestionManager:
             if progress_cb: progress_cb(95, "Finalizing project config...")
             self._write_scan_to_project(
                 scan_date, description, panos, floors, import_mode, source_import_path, cache_rel,
-                scan_id=scan_id, scan_dir_rel=scan_dir_rel
+                scan_id=scan_id, scan_dir_rel=scan_dir_rel,
+                transform_to_project=ws.matrix_to_list(T)
             )
             
             logger.info("Structured E57 Ingestion Successful!")
@@ -1214,11 +1235,12 @@ class IngestionManager:
             z_values = []
             
             e57_scans_count = 0
-            try:
-                e57 = pye57.E57(actual_import_path)
-                e57_scans_count = e57.root["data3D"].childCount()
-            except Exception:
-                pass
+            if pye57 is not None:
+                try:
+                    e57 = pye57.E57(actual_import_path)
+                    e57_scans_count = e57.root["data3D"].childCount()
+                except Exception:
+                    pass
 
             resolved_csv = csv_pose_file
             if not resolved_csv or not os.path.exists(resolved_csv):
@@ -1241,6 +1263,8 @@ class IngestionManager:
                 selected_source = "CSV file override"
                 z_values = [cp["position"][2] for cp in poses]
             else:
+                if pye57 is None:
+                    raise RuntimeError("E57 pose extraction requires the optional package 'pye57' (pip install pye57), or provide a CSV pose file.")
                 logger.info("Using E57 metadata scan poses as primary source.")
                 e57 = pye57.E57(actual_import_path)
                 try:
@@ -1303,6 +1327,14 @@ class IngestionManager:
             
             if progress_cb: progress_cb(80, "Extracting and downsampling E57 points...")
             pts, cols = extract_e57_pointcloud(actual_import_path, logger=logger)
+
+            T = ws.make_transform()
+            if len(pts) > 0:
+                T, align_info = self._maybe_auto_align(pts, scan_dir, auto_align=auto_align, progress_cb=progress_cb)
+                if not np.allclose(T, np.eye(4)):
+                    pts = ws.transform_pts(pts, T)
+                    panos, floors = ws.apply_transform_to_scan(panos, floors, T)
+                    logger.info(f"Applied baseline alignment to E57+Panos: yaw={align_info.get('yaw_deg'):.2f} deg")
             
             cache_rel = ""
             if len(pts) > 0:
@@ -1332,7 +1364,8 @@ class IngestionManager:
                 
             self._write_scan_to_project(
                 scan_date, description, panos, floors, import_mode, source_import_path, cache_rel,
-                scan_id=scan_id, scan_dir_rel=scan_dir_rel
+                scan_id=scan_id, scan_dir_rel=scan_dir_rel,
+                transform_to_project=ws.matrix_to_list(T)
             )
             logger.info("E57+Panos Ingestion Successful!")
             return True

@@ -71,50 +71,87 @@ export class WalkthroughRenderer {
         this.needsRender = true;
     }
 
+    hasCachedTexture(cacheKey) {
+        return !!(cacheKey && this.textureCache.has(cacheKey));
+    }
+
+    clearTextureCache() {
+        for (const [, entry] of this.textureCache.entries()) {
+            if (entry && entry.texture && this.panoSphere && this.panoSphere.material.map !== entry.texture) {
+                entry.texture.dispose();
+            }
+        }
+        this.textureCache.clear();
+    }
+
+    _revokeIfBlob(url) {
+        if (typeof url === 'string' && url.startsWith('blob:')) {
+            try {
+                URL.revokeObjectURL(url);
+            } catch (_) {}
+        }
+    }
+
     /**
      * Loads and displays the panoramic texture with LRU caching.
-     * @param {string} imgPath - File path / blob URL
+     * @param {string} loadUrl - File path or blob URL to load from (optional if cacheKey is already cached)
      * @param {function} [onLoaded] - Optional callback
+     * @param {string} [cacheKey] - Stable cache key (e.g. absolute image path); defaults to loadUrl
      */
-    updatePanoTexture(imgPath, onLoaded) {
-        if (this.textureCache.has(imgPath)) {
-            const entry = this.textureCache.get(imgPath);
+    updatePanoTexture(loadUrl, onLoaded, cacheKey = null) {
+        const key = cacheKey || loadUrl;
+        if (key && this.textureCache.has(key)) {
+            const entry = this.textureCache.get(key);
             entry.lastUsed = Date.now();
             this.panoSphere.material.map = entry.texture;
             this.panoSphere.material.needsUpdate = true;
             this.requestRender();
+            if (loadUrl && loadUrl !== key) this._revokeIfBlob(loadUrl);
             if (onLoaded) onLoaded(entry.texture);
             return;
         }
 
+        if (!loadUrl) return;
         const loader = new THREE.TextureLoader();
-        loader.load(imgPath, (texture) => {
+        loader.load(loadUrl, (texture) => {
+            this._revokeIfBlob(loadUrl);
             if ('colorSpace' in texture) {
                 texture.colorSpace = THREE.SRGBColorSpace;
             }
             texture.generateMipmaps = true;
             texture.minFilter = THREE.LinearMipmapLinearFilter;
 
-            this._cacheTexture(imgPath, texture);
+            this._cacheTexture(key, texture);
             this.panoSphere.material.map = texture;
             this.panoSphere.material.needsUpdate = true;
             this.requestRender();
             if (onLoaded) onLoaded(texture);
         }, undefined, (err) => {
-            console.error("Failed to load panorama texture:", imgPath, err);
+            this._revokeIfBlob(loadUrl);
+            console.error("Failed to load panorama texture:", key, err);
         });
     }
 
     /**
      * Prefetches a neighboring panorama texture into the LRU cache.
-     * @param {string} imgPath
+     * @param {string} loadUrl - File path or blob URL
+     * @param {string} [cacheKey] - Stable cache key (defaults to loadUrl)
      */
-    prefetchPanoTexture(imgPath) {
-        if (!imgPath || this.textureCache.has(imgPath)) return;
+    prefetchPanoTexture(loadUrl, cacheKey = null) {
+        const key = cacheKey || loadUrl;
+        if (!loadUrl || !key || this.textureCache.has(key)) {
+            if (loadUrl && loadUrl !== key) this._revokeIfBlob(loadUrl);
+            return;
+        }
         const loader = new THREE.TextureLoader();
-        loader.load(imgPath, (texture) => {
+        loader.load(loadUrl, (texture) => {
+            this._revokeIfBlob(loadUrl);
             if ('colorSpace' in texture) texture.colorSpace = THREE.SRGBColorSpace;
-            this._cacheTexture(imgPath, texture);
+            texture.generateMipmaps = true;
+            texture.minFilter = THREE.LinearMipmapLinearFilter;
+            this._cacheTexture(key, texture);
+        }, undefined, () => {
+            this._revokeIfBlob(loadUrl);
         });
     }
 

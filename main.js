@@ -34,22 +34,37 @@ function createWindow() {
 }
 
 function startPythonBackend() {
-    const pythonScript = path.join(__dirname, 'backend', 'app.py');
-    const localAppData = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Local');
-    const candidatePythons = [
-        path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
-        path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
-        path.join(localAppData, 'Programs', 'Python', 'Python310', 'python.exe')
-    ];
-    let pythonExe = 'python';
-    for (const candidate of candidatePythons) {
-        if (fs.existsSync(candidate)) {
-            pythonExe = candidate;
-            break;
+    const env = { ...process.env, AV_SHOWCASE_LOG_DIR: app.getPath('userData') };
+    const packagedExeName = process.platform === 'win32' ? 'app.exe' : 'app';
+    const packagedBackend = app.isPackaged ? path.join(process.resourcesPath, packagedExeName) : null;
+
+    if (packagedBackend && fs.existsSync(packagedBackend)) {
+        logApp(`Starting packaged Python backend: ${packagedBackend}`);
+        pythonProcess = spawn(packagedBackend, [], { env });
+    } else {
+        const pythonScript = path.join(__dirname, 'backend', 'app.py');
+        let pythonExe = process.platform === 'win32' ? 'python' : 'python3';
+        if (process.platform === 'win32') {
+            const localAppData = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Local');
+            const candidatePythons = [
+                path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
+                path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
+                path.join(localAppData, 'Programs', 'Python', 'Python310', 'python.exe')
+            ];
+            for (const candidate of candidatePythons) {
+                if (fs.existsSync(candidate)) {
+                    pythonExe = candidate;
+                    break;
+                }
+            }
         }
+        logApp(`Starting Python backend script: ${pythonScript} using ${pythonExe}`);
+        pythonProcess = spawn(pythonExe, ['-u', pythonScript], { env });
     }
-    logApp(`Starting Python backend script: ${pythonScript} using ${pythonExe}`);
-    pythonProcess = spawn(pythonExe, ['-u', pythonScript]);
+
+    pythonProcess.on('error', (err) => {
+        logApp(`Failed to start Python backend: ${err.message}`);
+    });
 
     pythonProcess.stdout.on('data', (data) => {
         logApp(`[Python]: ${data}`);
@@ -153,6 +168,17 @@ ipcMain.handle('write-file', async (event, { path: filePath, content }) => {
     }
 });
 
+ipcMain.handle('append-file', async (event, { path: filePath, content }) => {
+    try {
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.appendFileSync(filePath, content, 'utf-8');
+        return { success: true };
+    } catch (error) {
+        logApp(`File Append Error on ${filePath}: ${error.message}`);
+        return { success: false, error: error.message };
+    }
+});
+
 ipcMain.handle('read-file-bin', async (event, { path: filePath }) => {
     try {
         const data = fs.readFileSync(filePath);
@@ -164,17 +190,25 @@ ipcMain.handle('read-file-bin', async (event, { path: filePath }) => {
 });
 
 ipcMain.handle('api-request', async (event, { endpoint, payload }) => {
-    // In a real app we might use standard http requests to localhost from Main or Renderer
-    // This provides a secure way to do it via IPC if we strictly don't want Renderer accessing network
     try {
+        const cleanEndpoint = String(endpoint || '').replace(/^\/+/, '');
+        if (!cleanEndpoint.startsWith('api/') || cleanEndpoint.includes('..') || cleanEndpoint.includes('://')) {
+            return { success: false, error: `Invalid API endpoint: ${endpoint}` };
+        }
         const { net } = require('electron');
-        const response = await net.fetch(`http://localhost:8000/${endpoint}`, {
+        const response = await net.fetch(`http://127.0.0.1:8000/${cleanEndpoint}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload || {})
         });
-        const data = await response.json();
-        return { success: true, data };
+        let data = null;
+        try {
+            data = await response.json();
+        } catch (parseErr) {
+            const text = await response.text().catch(() => '');
+            data = { error: text || `HTTP ${response.status}` };
+        }
+        return { success: response.ok, status: response.status, data, error: response.ok ? undefined : (data && data.error) || `HTTP ${response.status}` };
     } catch (error) {
         console.error("API Request Error:", error);
         return { success: false, error: error.message };
@@ -265,21 +299,35 @@ ipcMain.handle('delete-project', async (event, { path: projectPath, deleteDisk }
         let diskError = null;
         
         // Clean up project files on disk ONLY if requested
-        if (deleteDisk && fs.existsSync(projectPath)) {
-            const pathLower = projectPath.toLowerCase().replace(/\\/g, '/');
-            const isSystemDir = pathLower.endsWith('/downloads') || 
-                                pathLower.endsWith('/desktop') || 
+        if (deleteDisk && projectPath && fs.existsSync(projectPath)) {
+            const os = require('os');
+            const resolved = path.resolve(projectPath);
+            const pathLower = resolved.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+            const homeLower = path.resolve(os.homedir()).toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+            const parsedRoot = path.parse(resolved).root.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+            const isSystemDir = pathLower === '' ||
+                                pathLower === '/' ||
+                                pathLower === parsedRoot ||
+                                pathLower === homeLower ||
+                                pathLower === '/home' ||
+                                pathLower === '/users' ||
+                                pathLower.endsWith('/downloads') ||
+                                pathLower.endsWith('/desktop') ||
                                 pathLower.endsWith('/documents') ||
                                 pathLower.endsWith('/onedrive') ||
-                                pathLower === 'c:' || 
-                                pathLower === 'c:/';
-                                
+                                /^[a-z]:$/.test(pathLower);
+
+            const hasProjectManifest = fs.existsSync(path.join(resolved, 'project.avproj')) ||
+                                       fs.existsSync(path.join(resolved, 'project.json'));
+
             if (isSystemDir) {
-                diskError = "Deletion of system folders (Downloads/Desktop/Documents) is blocked to protect your files.";
+                diskError = "Deletion of system, root, or home folders is blocked to protect your files.";
+            } else if (!hasProjectManifest) {
+                diskError = "Disk deletion blocked: target folder does not contain project.avproj or project.json.";
             } else {
                 try {
                     const { shell } = require('electron');
-                    await shell.trashItem(projectPath);
+                    await shell.trashItem(resolved);
                     diskDeleted = true;
                 } catch (err) {
                     diskDeleted = false;

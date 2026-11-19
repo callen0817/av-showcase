@@ -63,13 +63,30 @@ export class WalkthroughNavigation {
         return yValues[idx];
     }
 
+    clearNavMarkers() {
+        const group = this.renderer.navMarkersGroup;
+        if (!group) return;
+        while (group.children.length > 0) {
+            const child = group.children[group.children.length - 1];
+            group.remove(child);
+            if (child.geometry) child.geometry.dispose();
+            if (child.material) {
+                if (Array.isArray(child.material)) {
+                    child.material.forEach(m => m.dispose());
+                } else {
+                    child.material.dispose();
+                }
+            }
+        }
+    }
+
     /**
      * Updates 3D navigation rings inside the WebGL viewport relative to neighbors.
      * @param {Object} currentPano - The active panorama object
      * @param {Object[]} allPanos - List of all panoramas in the active scan
      */
     updateNavMarkers(currentPano, allPanos) {
-        this.renderer.navMarkersGroup.clear();
+        this.clearNavMarkers();
         if (!currentPano || !currentPano.neighbors) return;
 
         const currentThreePos = CoordsUtility.pythonToThree(currentPano.position, THREE);
